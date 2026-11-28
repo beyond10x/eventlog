@@ -5,6 +5,19 @@ under bare-version tags such as `0.1.0`.
 
 ## [Unreleased]
 
+### Changed
+
+- PostgreSQL: a local open (`connect`, `connect_local`, `local`, `local_with_blob_migration`) of a
+  schema that is already current issues no DDL. After the migration lock it finds the ledger
+  checksum current and every durable table and named index present, and returns without building
+  the `eventlog_expected_*` temporary tables or comparing the catalog. A local open that creates
+  the schema skips that comparison too, and `create_projections` on a local store skips it when
+  each projection is registered with the same indexed fields and its table holds every declared
+  index (it still compares each projection table). A ledger behind the code, a missing table or
+  index, or a changed projection runs the full migration and comparison as before. A local open
+  therefore no longer refuses a table whose shape changed while the ledger stayed current;
+  `PostgresEventStore::migrate` and the hosted `open` still compare every table.
+
 ## 0.10.0 — 2026-11-23
 
 ### Added

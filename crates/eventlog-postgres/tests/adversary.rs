@@ -3,7 +3,7 @@ use eventlog_core::{
     BoxFuture, EventLogError, EventStore, Expected, Guard, ProjectionSpec, ProjectionStore,
     Projector, RecordedEvent, StreamId, TenantId,
 };
-use eventlog_postgres::PostgresEventStore;
+use eventlog_postgres::{PoolOptions, PostgresConfig, PostgresEventStore};
 use std::{sync::Arc, time::Duration};
 use tokio_postgres::NoTls;
 
@@ -158,8 +158,16 @@ async fn schema_admission_refuses_inherited_event_children() {
             "the constructed inheritance changes the public reader"
         );
     }
+    // A local open of a current schema does not compare the catalog
+    // (story:open-current-schema-without-shape-check, decision A); the full admission does.
+    let admitted = PostgresEventStore::migrate(
+        PostgresConfig::isolated(&url, &prefix).expect("isolated fixture"),
+        PoolOptions::default(),
+        &[],
+    )
+    .await;
     assert!(
-        reopened.is_err(),
+        admitted.is_err(),
         "schema admission accepted a non-partition inheritance child that bypasses the events unique constraints"
     );
 }

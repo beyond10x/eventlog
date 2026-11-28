@@ -597,16 +597,158 @@ async fn validate_all_postgres_blobs(
     Ok(())
 }
 
+/// How much of the admission a migration runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// Build the expected schema in temporary tables and compare every table with it: the explicit
+    /// migration step.
+    Full,
+    /// A local open and a local store's projection registration: return after the migration lock
+    /// when the schema is already current ([`current`]), and skip the comparison after a create
+    /// in the same transaction. A table whose shape changed while the ledger stayed current is
+    /// seen only by the full admission and by the hosted [`validate`].
+    Local,
+}
+
+/// The indexes the owner's DDL creates by name with `IF NOT EXISTS`: a relation already holding
+/// one of these names makes the create skip that index.
+fn named_indexes(prefix: &str) -> [String; 3] {
+    [
+        format!("{prefix}_events_feed"),
+        format!("{prefix}_events_publication"),
+        format!("{prefix}_scope_counters_bytes"),
+    ]
+}
+
+/// Whether every one of `names` is a relation (`all`), or any one is (`!all`), in one query.
+async fn relations(
+    transaction: &Transaction<'_>,
+    names: &[String],
+    all: bool,
+) -> Result<bool, EventLogError> {
+    let aggregate = if all { "bool_and" } else { "bool_or" };
+    Ok(transaction
+        .query_one(
+            &format!(
+                "SELECT COALESCE({aggregate}(to_regclass(name) IS NOT NULL), false) FROM unnest($1::text[]) AS name"
+            ),
+            &[&names],
+        )
+        .await
+        .map_err(backend)?
+        .get(0))
+}
+
+/// Whether the owner's schema is the current edition with every requested projection admitted:
+/// every durable table and named index exists, the ledger names the current checksum, and each
+/// projection is registered with the same indexed fields, its table holding every declared index.
+/// Anything else, including a projection that does not validate, is for the full migration to
+/// repair or refuse.
+async fn current(
+    transaction: &Transaction<'_>,
+    prefix: &str,
+    projections: &[ProjectionSpec],
+) -> Result<bool, EventLogError> {
+    if projections.iter().any(|spec| spec.validate().is_err()) {
+        return Ok(false);
+    }
+    let tables: Vec<String> = projections
+        .iter()
+        .map(|spec| super::projection_table(prefix, spec.name))
+        .collect();
+    let names: Vec<String> = every_table()
+        .iter()
+        .map(|suffix| format!("{prefix}_{suffix}"))
+        .chain(named_indexes(prefix))
+        .chain(tables.iter().cloned())
+        .collect();
+    if !relations(transaction, &names, true).await? {
+        return Ok(false);
+    }
+    let ledger: bool = transaction
+        .query_one(
+            &format!(
+                "SELECT count(*) = 1 AND COALESCE(bool_and(version = 1 AND checksum = $1), false) FROM {prefix}_schema_version"
+            ),
+            &[&checksum()],
+        )
+        .await
+        .map_err(backend)?
+        .get(0);
+    if !ledger {
+        return Ok(false);
+    }
+    if projections.is_empty() {
+        return Ok(true);
+    }
+    let names: Vec<&str> = projections.iter().map(|spec| spec.name).collect();
+    let registered: Vec<(String, serde_json::Value)> = transaction
+        .query(
+            &format!(
+                "SELECT projection_name, indexed_fields FROM {prefix}_projection_registry WHERE projection_name = ANY($1)"
+            ),
+            &[&names],
+        )
+        .await
+        .map_err(backend)?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let installed: Vec<(String, String)> = transaction
+        .query(
+            "SELECT n.name, pg_get_indexdef(i.indexrelid) FROM unnest($1::text[]) AS n(name) JOIN pg_index i ON i.indrelid = to_regclass(n.name)",
+            &[&tables],
+        )
+        .await
+        .map_err(backend)?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    for (spec, table) in projections.iter().zip(&tables) {
+        let indexed = serde_json::to_value(spec.indexed)
+            .map_err(|_| EventLogError::Invalid("invalid projection shape".into()))?;
+        if !registered
+            .iter()
+            .any(|(name, recorded)| name == spec.name && *recorded == indexed)
+        {
+            return Ok(false);
+        }
+        for position in 0..spec.indexed.len() {
+            let definition = format!(" USING btree (tenant_id, idx_{position})");
+            if !installed
+                .iter()
+                .any(|(name, index)| name == table && index.ends_with(&definition))
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The full admission, as `PostgresEventStore::migrate` runs it, for the tests of this module.
+#[cfg(test)]
 pub(crate) async fn migrate(
     client: &mut Client,
     prefix: &str,
     projections: &[ProjectionSpec],
+) -> Result<(), EventLogError> {
+    migrate_admitting(client, prefix, projections, Admission::Full).await
+}
+
+/// [`migrate`] with the given admission and no predecessor blob import.
+pub(crate) async fn migrate_admitting(
+    client: &mut Client,
+    prefix: &str,
+    projections: &[ProjectionSpec],
+    admission: Admission,
 ) -> Result<(), EventLogError> {
     migrate_with_blob_migration(
         client,
         prefix,
         projections,
         LegacyBlobMigration::RefusePopulated,
+        admission,
     )
     .await
     .map(|_| ())
@@ -617,15 +759,28 @@ pub(crate) async fn migrate_with_blob_migration(
     prefix: &str,
     projections: &[ProjectionSpec],
     migration: LegacyBlobMigration,
+    admission: Admission,
 ) -> Result<BlobMigrationReport, EventLogError> {
     let transaction = client.transaction().await.map_err(backend)?;
     lock(&transaction, prefix).await?;
-    expected(&transaction)
-        .await
-        .map_err(|error| EventLogError::Invalid(format!("expected schema: {error}")))?;
+    if admission == Admission::Local && current(&transaction, prefix, projections).await? {
+        transaction.commit().await.map_err(backend)?;
+        return Ok(BlobMigrationReport::default());
+    }
     let mut existing = 0;
     for suffix in BASE {
         existing += usize::from(exists(&transaction, &format!("{prefix}_{suffix}")).await?);
+    }
+    // A local create makes every table from the DDL below in this transaction, so comparing them
+    // with the same DDL in temporary tables proves nothing, unless a foreign relation holds one of
+    // the index names that DDL creates only if absent.
+    let created_here = admission == Admission::Local
+        && existing == 0
+        && !relations(&transaction, &named_indexes(prefix), false).await?;
+    if !created_here {
+        expected(&transaction)
+            .await
+            .map_err(|error| EventLogError::Invalid(format!("expected schema: {error}")))?;
     }
     if existing != 0 && existing != BASE.len() {
         return Err(EventLogError::Invalid(format!(
@@ -867,14 +1022,18 @@ pub(crate) async fn migrate_with_blob_migration(
             ));
         }
     }
-    compare(&transaction, prefix, &every_table()).await?;
+    if !created_here {
+        compare(&transaction, prefix, &every_table()).await?;
+    }
     version(&transaction, prefix, &checksum()).await?;
     if report.upgraded {
         validate_all_postgres_blobs(&transaction, prefix).await?;
     }
-    drop_expected(&transaction)
-        .await
-        .map_err(|error| EventLogError::Invalid(format!("expected schema: {error}")))?;
+    if !created_here {
+        drop_expected(&transaction)
+            .await
+            .map_err(|error| EventLogError::Invalid(format!("expected schema: {error}")))?;
+    }
     transaction
         .commit()
         .await
@@ -1635,5 +1794,537 @@ mod projection_index_tests {
         );
         validate_projection(&mut sql, PREFIX, &LONG).await.unwrap();
         sql.batch_execute(&drop_all).await.unwrap();
+    }
+}
+
+/// A local open of a schema that is already current skips the temporary-table shape check; every
+/// other admission keeps it (story:open-current-schema-without-shape-check). What an open did is
+/// read from the statements it sent, through a proxy, never from how long it took.
+#[cfg(test)]
+mod open_current_tests {
+    use super::*;
+    use crate::PostgresEventStore;
+    use eventlog_core::EventStore;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The database to exercise against, when one was given, as `tests/conformance.rs` reads it.
+    fn url() -> Option<String> {
+        let value = std::env::var("EVENTLOG_TEST_POSTGRES_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        assert!(
+            value.is_some() || std::env::var_os("EVENTLOG_REQUIRE_POSTGRES").is_none(),
+            "required PostgreSQL proof cannot skip an absent database URL"
+        );
+        value
+    }
+
+    async fn client(url: &str) -> Client {
+        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+            .await
+            .expect("a connection");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+    }
+
+    /// Drop every table of `prefix`, its projection tables and the foreign relations a case made.
+    async fn fresh(sql: &Client, prefix: &str) {
+        let drops: String = every_table()
+            .iter()
+            .map(|suffix| format!("DROP TABLE IF EXISTS {prefix}_{suffix};"))
+            .chain([
+                format!(
+                    "DROP TABLE IF EXISTS {};",
+                    crate::projection_table(prefix, "tally")
+                ),
+                format!("DROP TABLE IF EXISTS {prefix}_events_feed;"),
+            ])
+            .collect::<Vec<_>>()
+            .concat();
+        sql.batch_execute(&drops)
+            .await
+            .expect("fresh test-owned tables");
+    }
+
+    /// A loopback proxy in front of the fixture that records the SQL text of every statement a
+    /// client sends: each simple-protocol `Query` and each extended-protocol `Parse`.
+    struct Recorder {
+        url: String,
+        statements: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Recorder {
+        async fn start(target: &str) -> Self {
+            let config: tokio_postgres::Config = target.parse().expect("a fixture URL");
+            let tokio_postgres::config::Host::Tcp(host) = &config.get_hosts()[0] else {
+                panic!("the statement recorder needs a TCP fixture");
+            };
+            let port = config.get_ports().first().copied().unwrap_or(5432);
+            let upstream = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .unwrap()
+                .next()
+                .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = listener.local_addr().unwrap();
+            let statements = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&statements);
+            tokio::spawn(async move {
+                while let Ok((client, _)) = listener.accept().await {
+                    tokio::spawn(record(client, upstream, Arc::clone(&sink)));
+                }
+            });
+            let quote =
+                |value: &str| format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"));
+            let mut parts = vec![
+                "host=127.0.0.1".to_owned(),
+                format!("port={}", local.port()),
+            ];
+            if let Some(user) = config.get_user() {
+                parts.push(format!("user={}", quote(user)));
+            }
+            if let Some(password) = config.get_password() {
+                parts.push(format!(
+                    "password={}",
+                    quote(&String::from_utf8_lossy(password))
+                ));
+            }
+            if let Some(database) = config.get_dbname() {
+                parts.push(format!("dbname={}", quote(database)));
+            }
+            Self {
+                url: parts.join(" "),
+                statements,
+            }
+        }
+
+        /// The statements recorded since the last call.
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.statements.lock().unwrap())
+        }
+    }
+
+    async fn record(
+        client: tokio::net::TcpStream,
+        upstream: std::net::SocketAddr,
+        statements: Arc<Mutex<Vec<String>>>,
+    ) -> std::io::Result<()> {
+        let server = tokio::net::TcpStream::connect(upstream).await?;
+        client.set_nodelay(true)?;
+        server.set_nodelay(true)?;
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+        // Untyped startup packets come first; an SSL or GSS encryption request precedes the real one.
+        loop {
+            let mut packet = vec![0_u8; 4];
+            from_client.read_exact(&mut packet).await?;
+            let length = u32::from_be_bytes(packet[..4].try_into().unwrap());
+            packet.resize(usize::try_from(length).unwrap(), 0);
+            from_client.read_exact(&mut packet[4..]).await?;
+            to_server.write_all(&packet).await?;
+            let code = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+            if code != 80_877_103 && code != 80_877_104 {
+                break;
+            }
+        }
+        loop {
+            let mut message = vec![0_u8; 5];
+            from_client.read_exact(&mut message).await?;
+            let length = u32::from_be_bytes(message[1..5].try_into().unwrap());
+            message.resize(usize::try_from(length).unwrap() + 1, 0);
+            from_client.read_exact(&mut message[5..]).await?;
+            let mut fields = message[5..].split(|byte| *byte == 0);
+            let text = match message[0] {
+                b'Q' => fields.next(),
+                // A Parse names its prepared statement before the statement's text.
+                b'P' => fields.nth(1),
+                _ => None,
+            };
+            if let Some(text) = text {
+                statements
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(text).into_owned());
+            }
+            to_server.write_all(&message).await?;
+        }
+    }
+
+    /// The statements that change the catalog or touch the temporary expected schema, judged by
+    /// whole words: a catalog read naming `attisdropped` is not a `DROP`.
+    fn ddl(statements: &[String]) -> Vec<&String> {
+        statements
+            .iter()
+            .filter(|statement| {
+                let upper = statement.to_uppercase();
+                upper.contains("EVENTLOG_EXPECTED")
+                    || upper
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|word| {
+                            matches!(word, "CREATE" | "DROP" | "ALTER" | "TEMP" | "TEMPORARY")
+                        })
+            })
+            .collect()
+    }
+
+    /// Whether the full shape check ran: it builds the expected events table before comparing.
+    fn built_expected_schema(statements: &[String]) -> bool {
+        statements
+            .iter()
+            .any(|statement| statement.contains("CREATE TEMP TABLE eventlog_expected_events"))
+    }
+
+    async fn ledger(sql: &Client, prefix: &str) -> String {
+        sql.query_one(
+            &format!("SELECT checksum FROM {prefix}_schema_version"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+    }
+
+    async fn present(sql: &Client, table: &str) -> bool {
+        exists(sql, table).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn reopening_a_current_schema_issues_no_ddl() {
+        let Some(url) = url() else {
+            eprintln!("skipped: EVENTLOG_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let sql = client(&url).await;
+        let prefix = "open_current";
+        fresh(&sql, prefix).await;
+        PostgresEventStore::connect(&url, prefix)
+            .await
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+        let proxy = Recorder::start(&url).await;
+        for open in ["first", "second"] {
+            PostgresEventStore::connect(&proxy.url, prefix)
+                .await
+                .unwrap()
+                .shutdown()
+                .await
+                .unwrap();
+            let statements = proxy.take();
+            assert!(!statements.is_empty(), "the proxy saw the {open} reopen");
+            let ddl = ddl(&statements);
+            assert!(
+                ddl.is_empty(),
+                "the {open} reopen of a current schema sent {} DDL or temporary-table statements \
+                 of {}: {ddl:#?}",
+                ddl.len(),
+                statements.len()
+            );
+        }
+        fresh(&sql, prefix).await;
+    }
+
+    #[tokio::test]
+    async fn a_fresh_create_builds_no_temporary_tables() {
+        let Some(url) = url() else {
+            eprintln!("skipped: EVENTLOG_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let sql = client(&url).await;
+        let prefix = "open_fresh";
+        fresh(&sql, prefix).await;
+        let proxy = Recorder::start(&url).await;
+        PostgresEventStore::connect(&proxy.url, prefix)
+            .await
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+        let statements = proxy.take();
+        let temporary: Vec<&String> = statements
+            .iter()
+            .filter(|statement| {
+                let upper = statement.to_uppercase();
+                upper.contains("TEMP TABLE") || upper.contains("EVENTLOG_EXPECTED")
+            })
+            .collect();
+        assert!(
+            temporary.is_empty(),
+            "a create in one transaction sent {} temporary-table statements of {}: {temporary:#?}",
+            temporary.len(),
+            statements.len()
+        );
+        assert_eq!(
+            ledger(&sql, prefix).await,
+            checksum(),
+            "the create happened"
+        );
+        fresh(&sql, prefix).await;
+    }
+
+    /// A relation that already holds the name of one of the owner's named indexes makes
+    /// `CREATE INDEX IF NOT EXISTS` skip that index, so a fresh create is checked in full then.
+    #[tokio::test]
+    async fn a_fresh_create_over_a_foreign_index_name_keeps_the_shape_check() {
+        let Some(url) = url() else {
+            eprintln!("skipped: EVENTLOG_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let sql = client(&url).await;
+        let prefix = "open_fresh_foreign";
+        fresh(&sql, prefix).await;
+        sql.batch_execute(&format!("CREATE TABLE {prefix}_events_feed (id INTEGER)"))
+            .await
+            .unwrap();
+        let proxy = Recorder::start(&url).await;
+        let refused = PostgresEventStore::connect(&proxy.url, prefix).await.err();
+        let statements = proxy.take();
+        assert!(
+            built_expected_schema(&statements),
+            "a fresh create beside a foreign {prefix}_events_feed ran the full shape check"
+        );
+        assert!(
+            matches!(&refused, Some(EventLogError::Invalid(message))
+                if message.contains(&format!("{prefix}_events"))),
+            "the events table without its feed index is refused: {refused:?}"
+        );
+        fresh(&sql, prefix).await;
+    }
+
+    #[tokio::test]
+    async fn a_ledger_behind_the_code_runs_the_full_migration_and_shape_check() {
+        let Some(url) = url() else {
+            eprintln!("skipped: EVENTLOG_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let sql = client(&url).await;
+        let prefix = "open_behind";
+        fresh(&sql, prefix).await;
+        PostgresEventStore::connect(&url, prefix)
+            .await
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+        // The blob-integrity edition: no batch record, no settlement floor, no publication index.
+        sql.batch_execute(&format!(
+            "DROP TABLE {prefix}_group_batches; DROP TABLE {prefix}_settlement_floor; \
+             DROP INDEX {prefix}_events_publication"
+        ))
+        .await
+        .unwrap();
+        sql.execute(
+            &format!("UPDATE {prefix}_schema_version SET checksum=$1"),
+            &[&blob_integrity_checksum()],
+        )
+        .await
+        .unwrap();
+        let proxy = Recorder::start(&url).await;
+        PostgresEventStore::connect(&proxy.url, prefix)
+            .await
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+        assert!(
+            built_expected_schema(&proxy.take()),
+            "an open of a ledger behind the code ran the full shape check"
+        );
+        assert_eq!(
+            ledger(&sql, prefix).await,
+            checksum(),
+            "the ledger was migrated"
+        );
+        assert!(present(&sql, &format!("{prefix}_group_batches")).await);
+        assert!(present(&sql, &format!("{prefix}_settlement_floor")).await);
+        fresh(&sql, prefix).await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_durable_table_runs_the_full_migration_and_shape_check() {
+        let Some(url) = url() else {
+            eprintln!("skipped: EVENTLOG_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let sql = client(&url).await;
+        let prefix = "open_missing";
+        fresh(&sql, prefix).await;
+        PostgresEventStore::connect(&url, prefix)
+            .await
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+        sql.batch_execute(&format!("DROP TABLE {prefix}_settlement_floor"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ledger(&sql, prefix).await,
+            checksum(),
+            "the ledger stays current"
+        );
+        let proxy = Recorder::start(&url).await;
+        PostgresEventStore::connect(&proxy.url, prefix)
+            .await
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+        assert!(
+            built_expected_schema(&proxy.take()),
+            "an open with a durable table missing ran the full shape check"
+        );
+        assert!(
+            present(&sql, &format!("{prefix}_settlement_floor")).await,
+            "the migration recreated the missing table"
+        );
+        fresh(&sql, prefix).await;
+    }
+
+    #[tokio::test]
+    async fn a_projection_whose_indexed_fields_changed_runs_the_full_migration_and_shape_check() {
+        let Some(url) = url() else {
+            eprintln!("skipped: EVENTLOG_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let sql = client(&url).await;
+        let prefix = "open_projection";
+        fresh(&sql, prefix).await;
+        let store = PostgresEventStore::connect(&url, prefix).await.unwrap();
+        store
+            .create_projections(Arc::new(eventlog_conformance::Tally))
+            .await
+            .unwrap();
+        store.shutdown().await.unwrap();
+        sql.batch_execute(&format!(
+            "UPDATE {prefix}_projection_registry SET indexed_fields='[\"other\"]'::jsonb \
+             WHERE projection_name='tally'"
+        ))
+        .await
+        .unwrap();
+        let proxy = Recorder::start(&url).await;
+        let store = PostgresEventStore::connect(&proxy.url, prefix)
+            .await
+            .unwrap();
+        proxy.take();
+        let registered = store
+            .create_projections(Arc::new(eventlog_conformance::Tally))
+            .await;
+        let statements = proxy.take();
+        store.shutdown().await.unwrap();
+        assert!(
+            built_expected_schema(&statements),
+            "a projection registered with other indexed fields ran the full shape check"
+        );
+        assert_eq!(
+            registered,
+            Err(EventLogError::Invalid(
+                "projection registration shape changed without a supported migration".into()
+            ))
+        );
+        fresh(&sql, prefix).await;
+    }
+
+    /// A named owner index or a declared projection index that is gone is not a current schema:
+    /// the full migration runs and recreates it, as it did before the skip.
+    #[tokio::test]
+    async fn a_missing_index_runs_the_full_migration_and_is_recreated() {
+        let Some(url) = url() else {
+            eprintln!("skipped: EVENTLOG_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let sql = client(&url).await;
+        let prefix = "open_index";
+        fresh(&sql, prefix).await;
+        let store = PostgresEventStore::connect(&url, prefix).await.unwrap();
+        store
+            .create_projections(Arc::new(eventlog_conformance::Tally))
+            .await
+            .unwrap();
+        store.shutdown().await.unwrap();
+        let table = crate::projection_table(prefix, "tally");
+        let projection_index: String = sql
+            .query_one(
+                "SELECT indexrelid::regclass::text FROM pg_index \
+                 WHERE indrelid=to_regclass($1) AND NOT indisprimary",
+                &[&table],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        sql.batch_execute(&format!(
+            "DROP INDEX {prefix}_events_publication; DROP INDEX {projection_index}"
+        ))
+        .await
+        .unwrap();
+        let proxy = Recorder::start(&url).await;
+        let store = PostgresEventStore::connect(&proxy.url, prefix)
+            .await
+            .unwrap();
+        assert!(
+            built_expected_schema(&proxy.take()),
+            "an open with a named owner index missing ran the full shape check"
+        );
+        assert!(present(&sql, &format!("{prefix}_events_publication")).await);
+        store
+            .create_projections(Arc::new(eventlog_conformance::Tally))
+            .await
+            .unwrap();
+        assert!(
+            built_expected_schema(&proxy.take()),
+            "a registration with a declared projection index missing ran the full shape check"
+        );
+        store.shutdown().await.unwrap();
+        let indexes: i64 = sql
+            .query_one(
+                "SELECT count(*) FROM pg_index WHERE indrelid=to_regclass($1) AND NOT indisprimary",
+                &[&table],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(indexes, 1, "the declared projection index was recreated");
+        fresh(&sql, prefix).await;
+    }
+
+    /// Decision A of the story: a local open no longer sees a table whose shape changed while the
+    /// ledger stayed current, and the hosted `validate()` still refuses it.
+    #[tokio::test]
+    async fn validate_refuses_a_changed_table_while_the_ledger_is_current() {
+        let Some(url) = url() else {
+            eprintln!("skipped: EVENTLOG_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let mut sql = client(&url).await;
+        let prefix = "open_drift";
+        fresh(&sql, prefix).await;
+        PostgresEventStore::connect(&url, prefix)
+            .await
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+        sql.batch_execute(&format!(
+            "ALTER TABLE {prefix}_commands ADD COLUMN drift TEXT"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            ledger(&sql, prefix).await,
+            checksum(),
+            "the ledger stays current"
+        );
+        assert_eq!(
+            validate(&mut sql, prefix).await,
+            Err(EventLogError::Invalid(format!(
+                "incompatible PostgreSQL schema: {prefix}_commands; explicit supported migration required"
+            )))
+        );
+        fresh(&sql, prefix).await;
     }
 }

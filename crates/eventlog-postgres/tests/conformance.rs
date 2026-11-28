@@ -68,13 +68,10 @@ async fn rewrite_rules_are_rejected_on_every_durable_table() {
             ))
             .await
             .unwrap();
-        match PostgresEventStore::connect(&url, prefix).await {
+        match admit(&url, prefix).await {
             Err(eventlog_core::EventLogError::Invalid(_)) => {}
             Err(error) => panic!("{table}: expected shape refusal, got {error:?}"),
-            Ok(adapter) => {
-                adapter.shutdown().await.unwrap();
-                panic!("rewrite rule on durable table {table} was admitted");
-            }
+            Ok(()) => panic!("rewrite rule on durable table {table} was admitted"),
         }
         observer
             .batch_execute(&format!("DROP RULE discard_insert ON {table}"))
@@ -176,12 +173,13 @@ async fn schema_admission_refuses_rules_that_suppress_command_receipts() {
     store(prefix).await.unwrap().shutdown().await.unwrap();
     let observer = client(&url).await;
     observer.batch_execute("CREATE RULE discard_receipt AS ON INSERT TO review_rewrite_commands DO INSTEAD NOTHING").await.unwrap();
-    match PostgresEventStore::connect(&url, prefix).await {
+    match admit(&url, prefix).await {
         Err(eventlog_core::EventLogError::Invalid(_)) => {}
         Err(error) => {
             panic!("schema admission must refuse the unsupported rewrite rule: {error:?}")
         }
-        Ok(admitted) => {
+        Ok(()) => {
+            let admitted = PostgresEventStore::connect(&url, prefix).await.unwrap();
             let stream = StreamId::new(TenantId::new("rewrite").unwrap(), "item", "one").unwrap();
             let event = [eventlog_conformance::event("item.received", 1)];
             let meta = eventlog_conformance::meta("same-command", &serde_json::json!({}));
@@ -786,6 +784,20 @@ async fn downgrade_blob_table(sql: &tokio_postgres::Client, prefix: &str) {
     .expect("exact predecessor blob table");
 }
 
+/// The full schema admission of a local database: the explicit migration, which compares every
+/// table with the expected shape. A local open of a schema whose ledger is current does not
+/// (story:open-current-schema-without-shape-check, decision A), so a shape changed behind a
+/// current ledger is refused here and by the hosted `open`.
+async fn admit(url: &str, prefix: &str) -> Result<(), EventLogError> {
+    use eventlog_postgres::{PoolOptions, PostgresConfig};
+    PostgresEventStore::migrate(
+        PostgresConfig::isolated(url, prefix)?,
+        PoolOptions::default(),
+        &[],
+    )
+    .await
+}
+
 async fn store(prefix: &str) -> Option<PostgresEventStore> {
     let url = url()?;
     let sql = client(&url).await;
@@ -1164,9 +1176,7 @@ async fn incomplete_companion_schema_is_refused_before_serving() {
         .await
         .expect("partial schema fixture");
     assert!(
-        PostgresEventStore::connect(&url, "partial_shape")
-            .await
-            .is_err(),
+        admit(&url, "partial_shape").await.is_err(),
         "an events column is not complete schema admission"
     );
     setup.drop_tables().await.expect("test cleanup");
@@ -3122,7 +3132,7 @@ async fn schema_admission_refuses_triggers_policies_generation_and_foreign_seque
             .await
             .expect("unknown schema shape");
         assert!(
-            PostgresEventStore::connect(&url, prefix).await.is_err(),
+            admit(&url, prefix).await.is_err(),
             "altered shape {prefix} must refuse before serving"
         );
         if prefix == "shape_trigger" {
@@ -4393,9 +4403,7 @@ async fn review2_postgres_admission_refuses_unenforced_check_and_unmigrated_lega
         "migration admission must compare the enforced CHECK expression, not its name"
     );
     assert!(
-        PostgresEventStore::connect(&url, "reviewtwo_check")
-            .await
-            .is_err(),
+        admit(&url, "reviewtwo_check").await.is_err(),
         "an unenforced integrity check must not be served"
     );
 
