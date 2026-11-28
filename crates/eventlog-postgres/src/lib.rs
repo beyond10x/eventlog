@@ -113,6 +113,10 @@ impl PostgresEventStore {
     }
 
     /// Open an isolated database, including an explicitly selected test-owned schema.
+    ///
+    /// A schema that is already current (ledger checksum, every durable table) opens without the
+    /// temporary-table shape comparison, and so does one this open creates; `migrate` and the
+    /// hosted `open` compare every table.
     /// # Errors
     /// Refuses hosted configurations or incompatible schemas.
     pub async fn local(
@@ -141,8 +145,14 @@ impl PostgresEventStore {
         let pool = Pool::new(config, options)?;
         let report = {
             let mut client = pool.acquire().await?;
-            let report =
-                schema::migrate_with_blob_migration(&mut client, &prefix, &[], migration).await?;
+            let report = schema::migrate_with_blob_migration(
+                &mut client,
+                &prefix,
+                &[],
+                migration,
+                schema::Admission::Local,
+            )
+            .await?;
             settle_restored_history(&mut client, &prefix).await?;
             client.settled();
             report
@@ -191,9 +201,14 @@ impl PostgresEventStore {
     ) -> Result<BlobMigrationReport, EventLogError> {
         let result = async {
             let mut client = pool.acquire().await?;
-            let report =
-                schema::migrate_with_blob_migration(&mut client, prefix, projections, migration)
-                    .await?;
+            let report = schema::migrate_with_blob_migration(
+                &mut client,
+                prefix,
+                projections,
+                migration,
+                schema::Admission::Full,
+            )
+            .await?;
             settle_restored_history(&mut client, prefix).await?;
             client.settled();
             Ok(report)
@@ -1301,7 +1316,13 @@ impl EventStore for PostgresEventStore {
         self.bounded(async move {
             let mut client = self.pool.acquire().await?;
             if self.allow_schema_writes {
-                schema::migrate(&mut client, &self.prefix, projector.projections()).await?;
+                schema::migrate_admitting(
+                    &mut client,
+                    &self.prefix,
+                    projector.projections(),
+                    schema::Admission::Local,
+                )
+                .await?;
             }
             for spec in projector.projections() {
                 schema::validate_projection(&mut client, &self.prefix, spec).await?;
